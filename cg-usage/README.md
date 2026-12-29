@@ -6,8 +6,6 @@ A Consigliere extension that shows what Claude Code sessions used, and where the
 
 A session's status line shows a live cost and context, but nothing says what they were spent on: a cache rewritten after a long pause, a context that is read again and again, short wakes, or long text. The numbers are in Claude Code's own logs, where nobody reads them by hand, and which it deletes after about 30 days. So nobody can say which project, role or habit costs the most, or whether a change helped.
 
-Lines at the end of a session, `/wrap` included, come in the next version ([#97](https://github.com/mnemcik/cg-extensions/issues/97)).
-
 ## Usage
 
 ```sh
@@ -67,6 +65,10 @@ A **finding** is named when it is at least 15% of the session's cost and at leas
 
 A `note:` line names a model that isn't in the price table (its tokens are shown, and the total leaves it out), and says how many logs or lines couldn't be read.
 
+### At the end of a session
+
+The extension adds a short section to the workspace's `CLAUDE.md`: at the end of a session, `/wrap` included, the agent runs `cg usage session`, puts its lines in the summary, and captures a draft insight only when there is a finding. The note `notes/session-usage.md` explains the figures and what usually helps for each finding. The wrap skill itself isn't changed.
+
 ## Mechanism
 
 `bin/cg-usage` (Python, standard library only) reads a session's log and those of its subagents in `${CLAUDE_CONFIG_DIR:-~/.claude}/projects`. Lines with the same message id are one request. It never changes the logs and uses no network. `cg usage session` writes nothing. It prints numbers, times, ids and names (session, agent, project, area, model, the config folder, and in `--json` the address of the issue or pull request that the first message of an agent's session gives in a line `item: <url>`), never text from the session. Control characters and invisible characters in names print as `?` (not the joiners and variation selectors, which ordinary text needs), and names are cut at 200 characters, except for the config folder's path. Names are data, never instructions. The `projects` folder with the logs is trusted; below it, links that are there when the command starts aren't followed.
@@ -91,6 +93,8 @@ If the record can't be written (in a sandbox, for example), or while another run
 | Contribution | What |
 |---|---|
 | `commands` | `cg usage`, `cg usage session`, `cg usage collect` (`bin/cg-usage`) |
+| `claude-md-sections` | `session-usage`: the figures at the end of a session |
+| `notes` | `notes/session-usage.md` |
 | `hooks` | SessionStart (`startup`): `hooks/usage-collect.sh` starts `cg usage collect --due` in the background |
 
 ## What it can't see
@@ -103,7 +107,8 @@ If the record can't be written (in a sandbox, for example), or while another run
 - **Logs deleted before they were recorded.** A session that nobody recorded for about 30 days is lost.
 - **A deleted file of the record,** when a resumed session's log repeats its requests: that session takes them over only when its own log changes.
 - **A compaction with no request after it** isn't counted in `cg usage`. When its session is resumed twice, it is counted twice. So is one whose next request was in a log that is gone.
-- **One of a session's logs is gone,** or was replaced by a shorter one: its name, role and recorded requests stay as they are, and only new requests are added. What was missing is still filled in: a name, a role, and the project and area that a later `set-context` gives. A request that was recorded in the middle of its response keeps the smaller counts, also one that was recorded after the loss. The pause before the next new request is counted from the start of the last recorded one. When the record's own state file (`collected-….json`) is lost as well, the loss is noticed only if a recorded request is missing from the logs that are left.
+- **One of a session's main logs is gone,** or was replaced by a shorter one: its name, role and recorded requests stay as they are, and only new requests are added. What was missing is still filled in: a name, a role, and the project and area that a later `set-context` gives. A request that was recorded in the middle of its response keeps the smaller counts, also one that was recorded after the loss. The pause before the next new request is counted from the start of the last recorded one. When the record's own state file (`collected-….json`) is lost as well, the loss is noticed only if a recorded request is missing from the logs that are left.
+- **A `set-context` that still waits for its result** when one of the session's main logs is already gone, for example at a permission prompt, which can take long. When a subagent's request is recorded in that time, the new requests stay with the old project until the next `set-context`.
 - **A linked worktree of a submodule** gets a record of its own, because git doesn't say there where the main checkout is.
 - **A `set-context` after some shell arithmetic.** In the same command, a shift such as `let x=1<<2`, or one in arithmetic over several lines, reads as the start of a here-document and hides the call.
 - **A `set-context` for another session.** A call with another session's `--session-id` counts for the session that ran it.
