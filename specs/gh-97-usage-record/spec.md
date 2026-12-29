@@ -85,21 +85,27 @@ the logs are gone, and shows where the tokens went.
   config folder and the item's URL.
 - **K3** The files are in `${XDG_STATE_HOME:-~/.local/state}/cg-usage/<folder name>-<hash of the main checkout's path>/`.
   Folders are created `700`, files `600`. Nothing is committed.
-- **K4** `cg usage collect` reads the logs of the workspace's sessions that are new or have changed, and brings their files
-  up to date, each written atomically. A request in a readable log of its own session is worked out again and replaces its
-  line, so a `set-context` or a last line that came later counts. One that is in no such log any more keeps its line. When
-  the session's main log is gone, its first line and all its recorded requests stay as they are, and only new requests are
-  added, with the project and area of the recorded request nearest in time. Running it again changes nothing. Two runs at
-  once: the second ends without doing anything. Nothing deletes records; the README says how.
+- **K4** `cg usage collect` reads the logs of the workspace's sessions that are new or have changed, and brings their
+  files up to date, each written atomically. A request in a readable log of its own session is worked out again and
+  replaces its line, so a `set-context` or a last line that came later counts. One that is in no such log any more keeps
+  its line. When the session's main log is gone, its first line and all its recorded requests stay as they are, and only
+  new requests are added, with the project and area of the recorded request nearest in time, or of a `set-context` in a
+  log that is left when that came later: the latest one before the request counts, unless a recorded request with a
+  project lies between the two. Recorded requests without a project are passed over. The same goes when one of several
+  main logs is gone or was replaced by a shorter one, also for recorded requests that are still in a log; only a
+  `set-context` that came later still gives a project and an area to one that had none. A new request in a turn that has
+  a recorded request joins that turn, whose recorded lines don't change; any other new turn comes after all recorded
+  ones. The pause of a new request counts from the request before it, recorded or new. Running it again changes nothing.
+  Two runs at once: the second ends without doing anything. Nothing deletes records; the README says how.
 - **K5** A session is the workspace's when it started in or below the main checkout, one of its worktrees, or a folder with
   cg's name for this workspace's worktrees (`<prefix>--<slug>`, `worktree.prefix` included), since they are removed later.
   Such a folder that still exists and belongs to another repository doesn't count. Other sessions are only counted.
 - **K6** A request is in one session's file only. One that another session's file already holds isn't written again. Within
   one run, the sessions with the older last request go first, since a resumed session outlasts the one it continues. So a
   resumed session has no first request of its own, while its first new request still knows how long the pause before it was.
-- **K7** A SessionStart hook (`startup`) starts `cg usage collect` in the background when the last complete run **for this
-  config folder** is more than a day old and the last attempt more than an hour. It prints nothing, adds under 100 ms to the
-  start, and never fails it.
+- **K7** A SessionStart hook (`startup`) starts `cg usage collect --due` in the background. It collects only when the last
+  complete run **for this config folder** is more than a day old and the last attempt more than an hour; otherwise it ends at
+  once, without reading a log or writing anything. The hook prints nothing, adds under 100 ms to the start, and never fails it.
 - **K8** A run that fails doesn't count as complete. `cg usage` shows, per config folder, when the last complete run was,
   and how many logs and lines couldn't be read.
 
@@ -112,7 +118,8 @@ the logs are gone, and shows where the tokens went.
   only in the row that holds it.
 - **U3** Below the table: the four figures of S3 as shares of the whole, without thresholds, and the cost without a project.
 - **U4** When the record can't be written (in a sandbox, for example) or while another collection runs, it shows what is
-  stored and says so.
+  stored and says so. A record folder that is a link, belongs to another user, or can't be checked or closed to others, or is
+  in a place where another user could replace it, is refused: `cg usage` ends with an error and shows nothing from it. One that others can only read is still shown.
 - **U5** `--json` prints the same rows with their tokens by kind.
 - **U6** Control and invisible characters in names print as `?`.
 
@@ -152,7 +159,7 @@ Each is a test on made-up logs, unless it says otherwise.
    the resume. A resume after a long pause shows as an idle rewrite in `cg usage` too (K6).
 10. A session from a removed worktree is included; one from a neighbouring repository, also one named like a worktree, isn't
     (K5). A command run in a linked worktree uses the same record as the main checkout.
-11. The hook returns within 100 ms with 1,000 logs waiting, and starts nothing within a day of a complete run (K7). A
+11. The hook returns within 100 ms with 1,000 logs waiting, and collects nothing within a day of a complete run (K7). A
     complete run for one config folder doesn't stop the one for another. After a failed run it waits an hour.
 12. With a read-only record, `cg usage` exits 0 with the stored table and the sentence of U4.
 13. Changing a price changes the cost of a stored session (P2). A fast request and one above a size limit get their own
