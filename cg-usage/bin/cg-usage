@@ -1,19 +1,31 @@
 #!/usr/bin/env python3
 """cg usage: what a Claude Code session used, from Claude Code's local logs.
 
-Read-only: no network, and no file is written. It prints numbers, times, ids and
-names, never text from a session. The log format is internal to Claude Code
+It reads the logs and never changes them; no network. `cg usage session` writes
+nothing. `cg usage` and `cg usage collect` keep a record outside the repository.
+Both the record and the output hold numbers, times, ids and names, never text from
+a session. The log format is internal to Claude Code
 (checked on 2.1.358). Definitions: specs/gh-97-usage-record/spec.md; the rules
 in brackets below (R1, S2, P3, ...) are the rules there.
 """
 import argparse
+import bisect
+import errno
+import fcntl
+import gzip
+import heapq
+import hashlib
 import json
+import math
 import os
 import re
 import stat
 import sys
+import time
 import unicodedata
-from datetime import datetime, timezone
+import zlib
+from collections import Counter
+from datetime import date, datetime, timedelta, timezone
 
 if sys.version_info < (3, 9):
     sys.exit("cg usage: needs Python 3.9 or later")
@@ -97,7 +109,9 @@ INVISIBLE_RE = re.compile(
 
 
 MAX_NAME = 200
+MAX_TIME = 250_000_000_000   # in the year 9892: every time below it has a date in every time zone
 MAX_ITEM = 500
+MAX_SMALL_FILE = 1_000_000
 
 
 class Failure(Exception):
@@ -339,10 +353,47 @@ def seconds(value):
     try:
         moment = datetime.fromisoformat(re.sub(r"Z$", "+00:00", typed(value, str, optional=False)))
         when = (moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)).timestamp()
-        datetime.fromtimestamp(when, timezone.utc)  # it can be shown in UTC too
-        return when
+        when = round(when, 3)  # as it is stored, so that the check below holds for the record too
+        if 0 <= when < MAX_TIME:
+            return when
+        raise Malformed
     except (ValueError, OverflowError, OSError):
         raise Malformed from None
+
+
+def time_of(entry):
+    try:
+        return seconds(entry.get("timestamp"))
+    except (Malformed, AttributeError):
+        return None
+
+
+def parsed(log):
+    """The log's lines as dicts; None for one that is none."""
+    for line in log:
+        if line.strip():
+            try:
+                entry = typed(json.loads(line), dict, optional=False)
+            except (ValueError, RecursionError, Malformed):
+                entry = None
+            yield entry
+
+
+def with_times(entries):
+    """(time, line) of a log's lines, never going back. A line without a time has that of the one before it, or of the first that has one."""
+    latest, waiting = None, []
+    for entry in entries:
+        when = time_of(entry)
+        if latest is None and when is None:
+            waiting.append(entry)
+            continue
+        latest = when if latest is None else max(latest, when or 0)
+        for early in waiting:
+            yield latest, early
+        waiting = []
+        yield latest, entry
+    for early in waiting:
+        yield 0, early
 
 
 def blocks(message):
@@ -410,10 +461,10 @@ class Session:
         self.name = self.role = self.item = None
         self.requests = []       # in the order of the logs, the main one first
         self.compactions = 0
-        self.unread_logs = self.unread_lines = 0
+        self.unread_logs = self.unread_mains = self.unread_lines = 0
         self._by_id = {}
         self._early = {}         # (log, message id) -> what lines without tokens had, until a line with tokens comes
-        self._log = 0            # which log is being read
+        self._log = 0            # which log is being read: 0 for the main ones, which count as one
         self._custom_title = self._agent_name = None
         self._calls = []         # (time, project, area) of each set-context that succeeded
         self._pending = {}       # tool call id -> (time, calls), until its result
@@ -423,27 +474,68 @@ class Session:
         self._compacted = False
         self._previous_end = None
 
-    def read_log(self, path, agent=None):
-        """Reads one log; agent is a subagent's type, None for the main log. False when it is no regular file."""
-        log = open_log(path)
-        if log is None:
-            return False
-        self._log += 1
+    def read_mains(self, paths):
+        """Reads the main logs as one, in the order of their lines' times. False when none of them could be read."""
+        logs = []
+        for path in paths:
+            try:
+                logs.append(open_log(path))
+            except FileNotFoundError:
+                self.unread_mains += 1  # deleted since the folder was listed
+            except OSError:
+                self.unread_logs += 1
+                self.unread_mains += 1
+        logs = [log for log in logs if log is not None]
+        failed = []
+        try:
+            entries = [self._parsed(log, failed) for log in logs]
+            # A session can go back to an earlier log, so the order of the files doesn't give that of the requests.
+            self._read(entries[0] if len(entries) == 1 else
+                       (entry for _, entry in heapq.merge(*map(with_times, entries), key=lambda pair: pair[0])), None)
+        finally:
+            for log in logs:
+                log.close()
+        self.unread_mains += len(failed)
+        return len(failed) < len(logs)
+
+    def read_subagent(self, path, agent):
+        try:
+            log = open_log(path)
+        except FileNotFoundError:
+            return
+        except OSError:
+            self.unread_logs += 1
+            return
+        if log is not None:
+            self._log += 1
+            with log:
+                self._read(self._parsed(log, []), agent)
+
+    def _parsed(self, log, failed):
+        """A log that can't be read to its end is added to failed."""
+        try:
+            yield from parsed(log)
+        except OSError:
+            self.unread_logs += 1
+            failed.append(log)
+
+    def _read(self, entries, agent):
         seen = set()
-        with log:
-            for line in log:
-                if not line.strip():
-                    continue
-                try:
-                    entry = typed(json.loads(line), dict, optional=False)
-                    uid = typed(entry.get("uuid"), str)
-                    if uid is not None and uid in seen:
-                        continue  # the same line again
-                    self._entry(entry, agent)
-                    seen.add(uid)
-                except (ValueError, RecursionError, Malformed):
-                    self.unread_lines += 1
-        return True
+        for entry in entries:
+            try:
+                uid = typed((entry or {}).get("uuid"), str)
+                if uid is not None and uid in seen:
+                    continue  # the same line again, also from a log that starts with a copy of another one
+                if entry is None:
+                    raise Malformed
+                self._entry(entry, agent)
+                seen.add(uid)
+            except (ValueError, RecursionError, Malformed):
+                self.unread_lines += 1
+
+    def call_times(self):
+        """When each set-context was run. A request up to the first takes its project from it only for want of an earlier one."""
+        return sorted(call[0] for call in self._calls)
 
     def finish(self):
         """What needs the whole log: turns' lengths, name, item, project and area."""
@@ -515,17 +607,17 @@ class Session:
                 self._pending[call_id] = (when, found)
         known = self._by_id.get(message_id)
         if known is None:
-            early = self._early.pop((self._log, message_id), {"text_chars": 0, "tool_chars": 0, "thought": False})
+            early = self._early.pop((self._log, message_id), {"time": when, "text_chars": 0, "tool_chars": 0, "thought": False})
             if tokens is None:
                 if message_id:
-                    self._early[self._log, message_id] = {"text_chars": early["text_chars"] + text, "tool_chars": early["tool_chars"] + tools,
-                                                          "thought": early["thought"] or thought}
+                    self._early[self._log, message_id] = {"time": early["time"], "text_chars": early["text_chars"] + text,
+                                                          "tool_chars": early["tool_chars"] + tools, "thought": early["thought"] or thought}
                 return
-            known = {"id": message_id, "time": when, "agent": agent, "log": self._log, **early}
+            known = {"id": message_id, "agent": agent, "log": self._log, **early}
             if agent is None:
                 known.update(
                     first=self._previous_end is None,
-                    gap=None if self._previous_end is None else when - self._previous_end,
+                    gap=None if self._previous_end is None else known["time"] - self._previous_end,
                     after_compaction=self._compacted, turn=len(self._turns) - 1,
                     wake=bool(self._turns) and self._turns[-1])
                 self._compacted = False
@@ -588,8 +680,11 @@ def config_folder():
     return os.path.realpath(os.environ.get("CLAUDE_CONFIG_DIR") or os.path.expanduser("~/.claude"))
 
 
-def find_log(config, session_id):
-    """The session's main log. A session can have moved to another folder: the log written last counts."""
+def find_logs(config, session_id):
+    """The session's main logs, the one written last at the end, and the folders of its subagents' logs.
+
+    A session can have moved to another folder, so there can be several.
+    """
     try:
         with os.scandir(os.path.join(config, "projects")) as entries:
             folders = [e.path for e in entries if e.is_dir(follow_symlinks=False)]
@@ -604,7 +699,7 @@ def find_log(config, session_id):
             continue
         if stat.S_ISREG(info.st_mode):
             found.append((info.st_mtime, path))
-    return max(found)[1] if found else None
+    return [path for _, path in sorted(found)], [os.path.join(folder, session_id, "subagents") for folder in sorted(folders)]
 
 
 def subagent_logs(folder, failed):
@@ -636,26 +731,32 @@ def agent_type(log):
     return UNKNOWN_AGENT
 
 
-def read_session(session_id):
-    config = config_folder()
-    path = find_log(config, session_id)
-    if path is None:
-        raise Failure("no session " + session_id + " in " + clean(config))
+def load_session(session_id, config, mains, folders):
+    """A session from its main logs, the one written last at the end, and the subagents' logs in these folders.
+
+    Its main_read says whether any main log could be read; without one, only the subagents' requests are known.
+    """
     session = Session(session_id, config)
-    try:
-        if not session.read_log(path):
-            raise Failure("no session " + session_id + " in " + clean(config))
-    except OSError:
-        raise Failure("can't read the log of session " + session_id) from None
 
     def unread():
         session.unread_logs += 1
-    for log in subagent_logs(os.path.join(path[:-len(".jsonl")], "subagents"), unread):
-        try:
-            session.read_log(log, agent_type(log))
-        except OSError:
-            unread()
+    session.main_read = session.read_mains(mains)
+    # The subagents' logs next to the newest main log come first: of two logs with the same request, the first one counts.
+    newest = os.path.join(mains[-1][:-len(".jsonl")], "subagents") if mains else None
+    for folder in sorted(folders, key=lambda folder: folder != newest):
+        for log in subagent_logs(folder, unread):
+            session.read_subagent(log, agent_type(log))
     session.finish()
+    return session
+
+
+def read_session(session_id):
+    config = config_folder()
+    mains, folders = find_logs(config, session_id)
+    session = load_session(session_id, config, mains, folders)
+    if not session.main_read:
+        raise Failure("can't read the log of session " + session_id if mains and session.unread_logs else
+                      "no session " + session_id + " in " + clean(config))
     return session
 
 
@@ -694,7 +795,7 @@ def output_split(request):
 
 
 def figures(requests):
-    """Everything that is shown, from the lines of numbers alone. Costs are in billionths of a dollar."""
+    """Everything that is shown, from the lines of numbers alone, of one session or of many. Costs are in billionths of a dollar."""
     tokens = dict.fromkeys(TOKEN_KINDS + ("text", "tool_calls", "other_output"), 0)
     cost = dict.fromkeys(("total", "input", "cache_write", "cache_read", "output",
                           "thinking", "text", "tool_calls", "other_output"), 0)
@@ -743,7 +844,7 @@ def figures(requests):
                 amount("idle_rewrites", 1)
                 idle["cost"] += 0 if rate is None else written
             if r["wake"] and r["turn_requests"] <= SHORT_WAKE_REQUESTS:
-                turns.add(r["turn"])
+                turns.add((r.get("session"), r["turn"]))
                 amount("short_wakes", 1)
                 wakes["cost"] += total
             if rate is not None:
@@ -814,6 +915,19 @@ def span(session):
     return min(r["time"] for r in session.requests), max(max(r["time"], r["end"]) for r in session.requests)
 
 
+def print_unpriced(figure):
+    for (model, speed), left_out in sorted(figure["unpriced"].items()):
+        print("note: {}{} isn't in the price table, so the total leaves it out ({} input, {} cache write, {} cache read, {} output tokens)".format(
+            clean(model), " in fast mode" if speed == "fast" else "", tokens_text(left_out["input"]),
+            tokens_text(left_out["cache_write_5m"] + left_out["cache_write_1h"]),
+            tokens_text(left_out["cache_read"]), tokens_text(left_out["output"])))
+
+
+def unread_text(logs, lines):
+    parts = [plural(n, word, word + "s") for n, word in ((logs, "log"), (lines, "line")) if n]
+    return "couldn't read " + " and ".join(parts) if parts else ""
+
+
 def print_session(session, figure):
     cost, total = figure["cost"], figure["cost"]["total"]
     first, last = span(session)
@@ -854,34 +968,35 @@ def print_session(session, figure):
     }
     for name in findings(figure):
         print("finding: {}, {} ({})".format(labels[name], money(figure[name]["cost"]), percent(figure[name]["cost"], total)))
-    for (model, speed), left_out in sorted(figure["unpriced"].items()):
-        print("note: {}{} isn't in the price table, so the total leaves it out ({} input, {} cache write, {} cache read, {} output tokens)".format(
-            clean(model), " in fast mode" if speed == "fast" else "", tokens_text(left_out["input"]),
-            tokens_text(left_out["cache_write_5m"] + left_out["cache_write_1h"]),
-            tokens_text(left_out["cache_read"]), tokens_text(left_out["output"])))
-    unread = [plural(n, word, word + "s") for n, word in ((session.unread_logs, "log"), (session.unread_lines, "line")) if n]
+    print_unpriced(figure)
+    unread = unread_text(session.unread_logs, session.unread_lines)
     if unread:
-        print("note: couldn't read " + " and ".join(unread))
+        print("note: " + unread)
+
+
+def cost_and_partial(cost, priced, unpriced):
+    """P3: what has no price has no cost, which isn't a cost of 0."""
+    return {"cost": None if unpriced and not priced else cost / DOLLAR, "partial": bool(priced and unpriced)}
+
+
+def moment(when):
+    return None if when is None else datetime.fromtimestamp(when, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def group_json(value):
+    return {"requests": value["requests"], "tokens": value["tokens"],
+            **cost_and_partial(value["cost"], value["priced"], value["requests"] - value["priced"])}
+
+
+def finding_json(figure, name):
+    total = figure["cost"]["total"]
+    shown = dict(figure[name], **cost_and_partial(figure[name]["cost"], *figure["amounts"]["text" if name == "text_output" else name]))
+    shown["share"] = None if shown["cost"] is None or not total else figure[name]["cost"] / total
+    return shown
 
 
 def session_json(session, figure):
     total = figure["cost"]["total"]
-
-    def cost_and_partial(cost, priced, unpriced):
-        """P3: what has no price has no cost, which isn't a cost of 0."""
-        return {"cost": None if unpriced and not priced else cost / DOLLAR, "partial": bool(priced and unpriced)}
-
-    def moment(when):
-        return None if when is None else datetime.fromtimestamp(when, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-    def group(value):
-        return {"requests": value["requests"], "tokens": value["tokens"],
-                **cost_and_partial(value["cost"], value["priced"], value["requests"] - value["priced"])}
-
-    def finding(name, amount=None):
-        shown = dict(figure[name], **cost_and_partial(figure[name]["cost"], *figure["amounts"][amount or name]))
-        shown["share"] = None if shown["cost"] is None or not total else figure[name]["cost"] / total
-        return shown
     first, last = span(session)
     groups = figure["groups"]
     return {
@@ -891,13 +1006,13 @@ def session_json(session, figure):
         "cost": {k: cost_and_partial(v, *figure["amounts"][k])["cost"] for k, v in figure["cost"].items()},
         "partial": cost_and_partial(total, *figure["amounts"]["total"])["partial"],
         "tokens": figure["tokens"],
-        "projects": [dict(project=p, area=a, **group(v)) for (p, a), v in by_cost(groups["project"])],
-        "models": [dict(model=m, **group(v)) for m, v in by_cost(groups["model"])],
-        "subagents": [dict(type=t, **group(v)) for t, v in by_cost(groups["agent"]) if t is not None],
+        "projects": [dict(project=p, area=a, **group_json(v)) for (p, a), v in by_cost(groups["project"])],
+        "models": [dict(model=m, **group_json(v)) for m, v in by_cost(groups["model"])],
+        "subagents": [dict(type=t, **group_json(v)) for t, v in by_cost(groups["agent"]) if t is not None],
         "context": {"first_request": figure["first_request"], "largest_request": figure["largest_request"],
                     "compactions": session.compactions},
-        "idle_rewrites": finding("idle_rewrites"), "short_wakes": finding("short_wakes"),
-        "large_context": finding("large_context"), "text_output": finding("text_output", "text"),
+        "idle_rewrites": finding_json(figure, "idle_rewrites"), "short_wakes": finding_json(figure, "short_wakes"),
+        "large_context": finding_json(figure, "large_context"), "text_output": finding_json(figure, "text_output"),
         "findings": findings(figure),
         "unpriced": [{"model": m, "speed": s, "tokens": t} for (m, s), t in sorted(figure["unpriced"].items())],
         "unread": {"logs": session.unread_logs, "lines": session.unread_lines},
@@ -919,26 +1034,968 @@ def session_command(args):
         print_session(session, figure)
 
 
+# --- the workspace (Terms, K5) ---
+
+SLUG_RE = re.compile(r"[a-z0-9][a-z0-9._-]*")
+
+
+def small_file(path):
+    """The text of a small file, or None. A link is followed, as cg and git do; a pipe or a device isn't read."""
+    try:
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                return None
+            data = f.read(MAX_SMALL_FILE + 1)
+    except (OSError, ValueError):
+        return None
+    return data.decode("utf-8", "surrogateescape") if len(data) <= MAX_SMALL_FILE else None
+
+
+def git_path(path):
+    """The path that a small file of git's holds on its only line, or None. One with a line feed in it isn't used, and never cut."""
+    line = re.sub(r"\r?\n\Z", "", small_file(path) or "")
+    return line if line and "\n" not in line and usable_path(line) else None
+
+
+def usable_path(text):
+    """Can this text from a file be a path at all?"""
+    try:
+        return isinstance(text, str) and b"\0" not in os.fsencode(text)
+    except UnicodeEncodeError:
+        return False
+
+
+def git_folder(checkout):
+    """The git folder that all worktrees of a checkout share, or None when it isn't the top of one.
+
+    Read from git's own files, so that no git command runs with a repository's settings.
+    """
+    path = os.path.join(checkout, ".git")
+    if os.path.isdir(path):
+        return os.path.realpath(path)
+    line = git_path(path)
+    if line is None or not line.startswith("gitdir: "):
+        return None
+    own = os.path.join(checkout, line[len("gitdir: "):])
+    shared = git_path(os.path.join(own, "commondir"))
+    return os.path.realpath(os.path.join(own, shared) if shared else own)
+
+
+def parents(folder):
+    while True:
+        yield folder
+        above = os.path.dirname(folder)
+        if above == folder:
+            return
+        folder = above
+
+
+def is_below(path, folder):
+    return path == folder or path.startswith(folder.rstrip("/") + "/")
+
+
+class Workspace:
+    """The main checkout of the workspace that serves the command, and where its record is."""
+
+    def __init__(self):
+        root = os.environ.get("CG_EXTENSION_WORKSPACE")
+        if not root:
+            try:
+                here = os.path.realpath(os.getcwd())
+            except OSError:
+                here = "/"
+            session = os.environ.get("CG_WORKSPACE", "")
+            candidates = [*parents(here), *([session] if os.path.isabs(session) else [])]
+            root = next((f for f in candidates if os.path.isfile(os.path.join(f, ".cg.json"))), None)
+        if not root or not os.path.isdir(root):
+            raise Failure("not in a Consigliere workspace")
+        self.root = checkout = os.path.realpath(root)
+        self.git = None
+        for top in parents(self.root):
+            self.git = git_folder(top)
+            if self.git:
+                checkout = top
+                main = os.path.dirname(self.git)
+                if os.path.basename(self.git) == ".git" and main != top:  # a linked worktree
+                    same = os.path.normpath(os.path.join(main, os.path.relpath(self.root, top)))
+                    if os.path.isdir(same):
+                        self.root, checkout = same, main
+                break
+        # cg names a worktree "<prefix>--<slug>"; the prefix is the main checkout unless .cg.json sets one.
+        prefix = os.path.join(checkout, self._prefix() or checkout)
+        self.prefix = os.path.join(os.path.realpath(os.path.dirname(prefix)), os.path.basename(prefix)) + "--"
+        self.places = [self.root, *(place for place in self._worktrees() if not self._is_foreign(place))]
+        self._known = {}
+        state = os.environ.get("XDG_STATE_HOME", "")
+        if not os.path.isabs(state):
+            state = os.path.expanduser("~/.local/state")
+        self.record = os.path.join(os.path.realpath(state), "cg-usage", os.path.basename(self.root)[:60] + "-" + short_hash(self.root))
+
+    def _prefix(self):
+        try:
+            prefix = json.loads(small_file(os.path.join(self.root, ".cg.json")) or "")["worktree"]["prefix"]
+            return prefix if usable_path(prefix) else None
+        except (ValueError, KeyError, TypeError, RecursionError):
+            return None
+
+    def _worktrees(self):
+        """The folders of the linked worktrees that git knows."""
+        folder = os.path.join(self.git or "", "worktrees")
+        try:
+            names = os.listdir(folder) if self.git else []
+        except OSError:
+            names = []
+        links = [git_path(os.path.join(folder, name, "gitdir")) for name in names]
+        return [os.path.realpath(os.path.join(folder, name, os.path.dirname(link))) for name, link in zip(names, links) if link]
+
+    def holds(self, folder):
+        """Is a session that started in this folder the workspace's (K5)?"""
+        if folder not in self._known:
+            self._known[folder] = self._holds(os.path.realpath(folder))
+        return self._known[folder]
+
+    def _holds(self, folder):
+        if any(is_below(folder, place) for place in self.places):
+            return True
+        if not folder.startswith(self.prefix):
+            return False
+        slug = folder[len(self.prefix):].split("/", 1)[0]
+        return bool(SLUG_RE.fullmatch(slug)) and not self._is_foreign(self.prefix + slug)
+
+    def _is_foreign(self, folder):
+        """Is there a checkout that isn't one of this repository, or one that can't be told? A folder that is gone isn't."""
+        try:
+            os.lstat(os.path.join(folder, ".git"))
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except OSError:
+            return True
+        git = git_folder(folder)
+        # A worktree that git has forgotten still names its old place below the workspace's git folder.
+        return not (git and self.git and (git == self.git or is_below(git, os.path.join(self.git, "worktrees"))))
+
+
+def short_hash(text):
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()[:16]
+
+
+# --- the record (K1-K8) ---
+
+SCHEMA = 1
+MAX_NAMED = 5
+REPLACED = 10 ** 12  # as the size of a log that got shorter: whatever it has now is less
+DAY, HOUR = 86_400, 3600
+STORED_ID_RE = re.compile(rb'^\{"id":"([0-9a-f]{16})"', re.M)
+COUNTS = ("input", "cache_write_5m", "cache_write_1h", "cache_read", "output", "thinking", "text_chars", "tool_chars")
+
+
+class Unreadable(Exception):
+    """A file of the record that can't be read. It is left as it is."""
+
+
+def stored(request):
+    """A request as its line of numbers (K1). What is 0, false or unknown is left out."""
+    line = {"id": short_hash(request["id"]), "time": request["time"], "model": request["model"]}
+    if request["speed"] == "fast":
+        line["speed"] = "fast"
+    if request["agent"] is not None:
+        line["agent"] = request["agent"]
+    line.update((key, request[key]) for key in COUNTS if request[key])
+    if request["thought"] and not request["thinking_counted"]:
+        line["undivided"] = True  # its output can't be divided into thinking and the rest (R3)
+    line.update((key, request[key]) for key in ("project", "area") if request[key] != NO_PROJECT)
+    if request["agent"] is None:
+        if request["gap"] is not None:
+            line["gap"] = round(request["gap"], 3)
+        line.update((key, True) for key in ("first", "after_compaction", "wake") if request[key])
+        line.update(turn=request["turn"], turn_requests=request["turn_requests"])
+    return line
+
+
+def restored(line, session_id):
+    """The request of a stored line, as figures() takes it."""
+    undivided = line.get("undivided", False)
+    return {
+        "id": line["id"], "session": session_id, "time": line["time"], "model": line["model"], "speed": line.get("speed", "standard"),
+        "agent": line.get("agent"), **{key: line.get(key) or 0 for key in COUNTS}, "thought": undivided, "thinking_counted": not undivided,
+        "project": line.get("project", NO_PROJECT), "area": line.get("area", NO_PROJECT), "gap": line.get("gap"),
+        "first": line.get("first", False), "after_compaction": line.get("after_compaction", False), "wake": line.get("wake", False),
+        "turn": line.get("turn"), "turn_requests": line.get("turn_requests") or 0,
+    }
+
+
+def check_line(line):
+    typed(line, dict, optional=False)
+    for key in ("id", "model"):
+        typed(line.get(key), str, optional=False)
+    for key in ("speed", "agent", "project", "area"):
+        typed(line.get(key), str)
+    for key in ("undivided", "first", "after_compaction", "wake"):
+        typed(line.get(key), bool)
+    for key in (*COUNTS, "turn_requests"):
+        typed(line.get(key), int)
+    for key, least in (("time", 0), ("gap", -MAX_TIME), ("turn", -1)):
+        value = line.get(key, None if key == "time" else 0)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not least <= value < MAX_TIME:
+            raise Malformed
+    return line
+
+
+def record_bytes(path):
+    try:
+        f = open_own(path)
+        if f is None:
+            raise Unreadable
+        with f, gzip.GzipFile(fileobj=f) as unpacked:
+            return unpacked.read()
+    except (OSError, EOFError, zlib.error):
+        raise Unreadable from None
+
+
+def is_foreign_copy(path, data):
+    """Does the file name another session than its first line, as a copy of a session's file does?"""
+    try:
+        return json.loads(data.split(b"\n", 1)[0])["session"] + ".jsonl.gz" != os.path.basename(path)
+    except (ValueError, KeyError, TypeError, RecursionError):
+        return False
+
+
+def check_head(head):
+    if typed(head, dict, optional=False).get("schema") != SCHEMA:
+        raise Malformed
+    for key in ("session", "config"):
+        typed(head.get(key), str, optional=False)
+    for key in ("name", "role", "item"):
+        typed(head.get(key), str)
+    return head
+
+
+def read_record(path, since=None):
+    """The first line of a session's file, and its requests' lines by id. A file whose last request is before the day since gives no lines."""
+    lines = record_bytes(path).splitlines()
+    try:
+        head = check_head(json.loads(lines[0] if lines else b""))
+        if head["session"] + ".jsonl.gz" != os.path.basename(path) or not ID_RE.fullmatch(head["session"]):
+            raise Malformed
+        # The lines are in the order of their times, so the last one tells whether the others matter.
+        if since and lines[1:] and local_day(check_line(json.loads(lines[-1]))["time"]) < since:
+            return head, {}
+        requests = [check_line(json.loads(line)) for line in lines[1:]]
+    except (ValueError, RecursionError, Malformed):
+        raise Unreadable from None
+    return head, {line["id"]: line for line in requests}
+
+
+def write_file(path, data):
+    """Writes the file in one step, with mode 600. Only the run that holds the lock writes, so one temporary name is enough."""
+    temporary = os.path.join(os.path.dirname(path), ".new")
+    try:
+        os.unlink(temporary)  # a run that was killed left it
+    except FileNotFoundError:
+        pass
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        os.unlink(temporary)
+        raise
+
+
+def dumps(value):
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def make_place(place):
+    """Creates the missing folders of a place, each with mode 700 and only below one that was checked."""
+    if not check_place(place):
+        make_place(os.path.dirname(place))
+        try:
+            os.mkdir(place, 0o700)
+        except FileExistsError:
+            pass  # somebody else was faster
+        if not check_place(place):
+            raise Failure("won't use the record: {} was deleted".format(clean(place)))
+
+
+def check_place(place):
+    """Refuses a place where another user could replace the record's folder, in any folder up to the root. False when it doesn't exist.
+
+    place has no links in it. Each folder has to belong to this user or to root, and must not let every user write, except with
+    the sticky bit, as in /tmp. One that a group can write to is accepted, since some systems create a user's own folders like that.
+    """
+    folder, exists = place, True
+    try:
+        trusted = {os.geteuid(), 0, os.stat("/").st_uid}  # in a sandbox that maps only this user, root's folders seem to be another's
+        while True:
+            try:
+                info = os.lstat(folder)
+            except FileNotFoundError:
+                exists = False
+            else:
+                if not stat.S_ISDIR(info.st_mode):
+                    raise Failure("won't use the record: {} is a link or no folder".format(clean(folder)))
+                if info.st_uid not in trusted:
+                    raise Failure("won't use the record: another user can replace it, since {} belongs to user id {}, not to you".format(
+                        clean(folder), info.st_uid))
+                if info.st_mode & 0o002 and not info.st_mode & stat.S_ISVTX:
+                    raise Failure("won't use the record: another user can replace it, since every user can write to " + clean(folder))
+            if folder == os.path.dirname(folder):
+                return exists
+            folder = os.path.dirname(folder)
+    except OSError as error:
+        raise Failure("won't use the record: {} can't be checked: {}".format(clean(folder), error.strerror)) from None
+
+
+def check_folders(workspace, purpose):
+    """Refuses a record whose folder, or the one above it, is a link, another user's, or can't be checked or closed to others (K3).
+
+    Nothing is written to a refused record, and nothing from it is shown. The upper folder comes first: once it is closed,
+    nobody else can swap the one below it. purpose:
+    - "write": missing folders are created, and other users' rights are taken away.
+    - "read": a folder that others can only read is left as it is, since this may be a sandbox that allows no changes.
+    - "look": nothing is changed. False when others could have written there.
+    """
+    upper = os.path.dirname(workspace.record)
+    place = os.path.dirname(upper)
+    if purpose == "write":
+        make_place(place)
+    elif not check_place(place):
+        return True
+    for folder in (upper, workspace.record):
+        if purpose == "write":
+            try:
+                os.mkdir(folder, 0o700)
+            except FileExistsError:
+                pass
+        try:
+            fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                info = os.fstat(fd)
+                if info.st_uid != os.geteuid():
+                    raise Failure("won't use the record: {} belongs to another user".format(clean(folder)))
+                if info.st_mode & (0o077 if purpose == "write" else 0o022):
+                    if purpose == "look":
+                        return False
+                    os.fchmod(fd, 0o700)
+            finally:
+                os.close(fd)
+        except FileNotFoundError:
+            return True
+        except OSError as error:
+            reason = "is a link or no folder" if error.errno in (errno.ELOOP, errno.ENOTDIR) else \
+                "can't be checked and closed to other users: {}".format(error.strerror)
+            raise Failure("won't use the record: {} {}".format(clean(folder), reason)) from None
+    return True
+
+
+def open_own(path):
+    """A file of the record, or None when it is a link, no regular file or another user's."""
+    f = open_log(path)
+    if f is not None and os.fstat(f.fileno()).st_uid != os.geteuid():
+        f.close()
+        return None
+    return f
+
+
+def record_files(workspace, ending):
+    try:
+        with os.scandir(workspace.record) as entries:
+            return sorted(e.path for e in entries if e.name.endswith(ending) and not e.name.startswith("."))
+    except FileNotFoundError:
+        return []
+    except OSError as error:
+        raise Failure("can't read the record in {}: {}".format(clean(workspace.record), error.strerror)) from None
+
+
+def print_unreadable(workspace, names):
+    print("note: couldn't read {} of the record, so new requests of {} aren't recorded: {} in {}".format(
+        plural(len(names), "file", "files"), "its session" if len(names) == 1 else "their sessions",
+        ", ".join(clean(name) for name in names[:MAX_NAMED]) + (" and others" if len(names) > MAX_NAMED else ""), clean(workspace.record)))
+
+
+class State:
+    """What the runs of one config folder left: when, which logs are done, and what couldn't be read (K8)."""
+
+    def __init__(self, path, config=None):
+        self.path, self.config = path, config
+        self.attempt = self.complete = None
+        self.others = self.unread = 0   # sessions that aren't the workspace's, main logs that can't be opened
+        self.sessions = {}              # id -> [signature of its logs, unread logs, unread lines, has it a file in the record?]
+        self.sizes = {}                 # id -> its main logs' sizes (see main_sizes); kept as long as the session has a file
+        try:
+            f = open_own(path)
+            if f is None:
+                return
+            with f:
+                saved = json.load(f)
+            if saved["schema"] != SCHEMA:
+                return
+            times = [None if saved[k] is None else float(typed(saved[k], (int, float))) for k in ("attempt", "complete")]
+            counts = [typed(saved[k], int, optional=False) for k in ("others", "unread")]
+            sessions = typed(saved["sessions"], dict, optional=False)
+            for values in sessions.values():
+                for value, kind in zip(values, (str, int, int, bool)):
+                    typed(value, kind, optional=False)
+                _, _, _, _ = values
+            sizes = typed(saved["sizes"], dict, optional=False)
+            for known in sizes.values():
+                for value in typed(known, dict, optional=False).values():
+                    typed(value, int, optional=False)
+            for when in times:
+                moment(when)
+            self.config = config or typed(saved["config"], str, optional=False)
+        except (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError, Malformed):
+            return  # as if there had been no run: everything is read again
+        (self.attempt, self.complete), (self.others, self.unread), self.sessions, self.sizes = times, counts, sessions, sizes
+
+    def save(self):
+        write_file(self.path, dumps({"schema": SCHEMA, "config": self.config, "attempt": self.attempt, "complete": self.complete,
+                                     "others": self.others, "unread": self.unread, "sessions": self.sessions, "sizes": self.sizes}))
+
+    def due(self, now):
+        """K7. A time in the future (the clock was set back) counts as long ago."""
+        def within(when, limit):
+            return when is not None and 0 <= now - when <= limit
+        return not within(self.complete, DAY) and not within(self.attempt, HOUR)
+
+    def unread_counts(self):
+        return self.unread + sum(s[1] for s in self.sessions.values()), sum(s[2] for s in self.sessions.values())
+
+
+def state_of(workspace, config):
+    return State(os.path.join(workspace.record, "collected-" + short_hash(config) + ".json"), clean(config))
+
+
+def all_logs(config):
+    """Every session's main logs (when each was written, and its path; the newest last), the folders of its subagents' logs, and how many folders couldn't be read."""
+    projects = os.path.join(config, "projects")
+    mains, folders, unread = {}, {}, 0
+    try:
+        with os.scandir(projects) as entries:
+            places = sorted(e.path for e in entries if e.is_dir(follow_symlinks=False))
+    except OSError:
+        raise Failure("can't read the folder with Claude Code's logs, " + clean(projects)) from None
+    for place in places:
+        try:
+            with os.scandir(place) as entries:
+                for e in entries:
+                    stem, ending = os.path.splitext(e.name)
+                    if ending == ".jsonl" and ID_RE.fullmatch(stem) and e.is_file(follow_symlinks=False):
+                        try:
+                            mains.setdefault(stem, []).append((e.stat(follow_symlinks=False).st_mtime, e.path))
+                        except FileNotFoundError:
+                            pass
+                    elif ID_RE.fullmatch(e.name) and e.is_dir(follow_symlinks=False):
+                        folders.setdefault(e.name, []).append(os.path.join(e.path, "subagents"))
+        except OSError:
+            unread += 1
+    return {k: sorted(v) for k, v in mains.items()}, {k: sorted(v) for k, v in folders.items()}, unread
+
+
+def main_sizes(mains, known):
+    """(the size of each main log by a hash of its path, does one of them say less than it did?).
+
+    A log that is gone keeps its size, so that it counts again when it comes back. One that got shorter was replaced: it has
+    the size REPLACED from then on, however long it gets.
+    """
+    now = {}
+    for path in mains:
+        try:
+            now[short_hash(path)] = os.lstat(path).st_size
+        except OSError:
+            pass  # deleted since the folder was listed
+    sizes = {**known, **{k: v if v >= known.get(k, 0) else REPLACED for k, v in now.items()}}
+    return sizes, any(now.get(k, -1) < v for k, v in sizes.items())
+
+
+def signature(mains, folders):
+    """Changes when a log of the session, or the file with a subagent's type, does."""
+    paths = list(mains)
+    for folder in folders:
+        for log in subagent_logs(folder, lambda: None):
+            paths += [log, log[:-len(".jsonl")] + ".meta.json"]
+    parts = [str(SCHEMA)]
+    for path in paths:
+        try:
+            info = os.lstat(path)
+            parts.append("{} {} {} {}".format(path, info.st_size, info.st_mtime_ns, info.st_ctime_ns))
+        except OSError:
+            parts.append(path)
+    return short_hash("\n".join(parts))
+
+
+def start_folder(mains):
+    """The folder a session started in: the first one its logs name. Raises OSError when none names one and one can't be read."""
+    failed, found = None, []
+    for path in mains:
+        try:
+            named = first_folder(path)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            failed = error
+            continue
+        if named:
+            found.append(named)
+    if failed and not found:
+        raise failed
+    return min(found, key=lambda named: named[0])[1] if found else None
+
+
+def first_folder(path):
+    """(time, folder) of the first line that names one, or None."""
+    log = open_log(path)
+    if log is not None:
+        with log:
+            for when, entry in with_times(parsed(log)):
+                folder = (entry or {}).get("cwd")
+                if usable_path(folder) and os.path.isabs(folder):
+                    return when, folder
+    return None
+
+
+class Changed:
+    """A session whose logs are new or have changed, as the lines to be stored."""
+
+    def __init__(self, session, written, lost):
+        self.lost = lost  # is a main log gone, shorter or unread, one of several or the only one?
+        self.id, self.calls = session.id, session.call_times()
+        self.head = {"schema": SCHEMA, "session": session.id, "name": session.name, "role": session.role, "item": session.item,
+                     "config": clean(session.config)}
+        self.lines = [stored(r) for r in session.requests]
+        # K6: a resumed session outlasts the one it continues. Its subagents don't count, since they can work on after the
+        # session was resumed; and until it has a request of its own, only its log is newer.
+        main = [line["time"] for line in self.lines if "agent" not in line]
+        self.order = max(main or [line["time"] for line in self.lines], default=0), written, session.id
+
+    def merged(self, head, recorded, elsewhere):
+        """The file's new first line and lines (K4, K6). elsewhere: the ids that another session's file holds."""
+        lines = dict(recorded)
+        fresh = [dict(line) for line in self.lines if line["id"] not in elsewhere]
+        ids = {line["id"] for line in self.lines}
+        # Without the state of the last run, a lost log shows only where a recorded request is missing.
+        if recorded and (self.lost or any(line["id"] not in ids for line in recorded.values() if "agent" not in line)):
+            head = {**head, **{key: head.get(key) or self.head[key] for key in ("name", "role", "item")}}
+            fresh = self._added(recorded, fresh)
+        else:
+            head = self.head
+            for line in fresh:
+                if line.get("agent") == UNKNOWN_AGENT and "agent" in recorded.get(line["id"], {}):
+                    line["agent"] = recorded[line["id"]]["agent"]
+        lines.update((line["id"], line) for line in fresh)
+        return head, sorted(lines.values(), key=lambda line: (line["time"], line["id"]))
+
+    def _added(self, recorded, fresh):
+        """What a session that lost a log adds to its record. The logs that are left don't say everything, so recorded lines stay (K4)."""
+        by_time = sorted(recorded.values(), key=lambda line: line["time"])
+        known = [line for line in by_time if "project" in line]
+        times = [line["time"] for line in known]
+        main = [line for line in by_time if "turn" in line]
+        main_times = [line["time"] for line in main]
+        after = max((line["turn"] for line in main), default=0) + 2  # a log can start within a turn, which is its turn -1
+        joined = {line["turn"]: recorded[line["id"]] for line in fresh if "turn" in line and "turn" in recorded.get(line["id"], {})}
+        filled = [{**recorded[line["id"]], **{key: line[key] for key in ("project", "area") if key in line}} for line in fresh
+                  if "project" in line and line["id"] in recorded and "project" not in recorded[line["id"]]]
+        added = [line for line in fresh if line["id"] not in recorded]
+        new_in_turn = Counter(line.get("turn") for line in added)
+        for line in added:
+            k, call = bisect.bisect_left(times, line["time"]), bisect.bisect_left(self.calls, line["time"])
+            if not call:
+                near = known[max(0, k - 1):k + 1]
+            else:  # the last set-context counts, unless a request was recorded after it: that one can know a later one
+                near = known[k - 1:k] if k and times[k - 1] > self.calls[call - 1] else []
+            if near:
+                nearest = min(near, key=lambda other: abs(other["time"] - line["time"]))
+                line.update((key, nearest[key]) for key in ("project", "area") if key in nearest)
+            if "turn" not in line:
+                continue
+            k = bisect.bisect_left(main_times, line["time"])
+            if k and line["time"] - main_times[k - 1] < line.get("gap", math.inf):
+                line.pop("first", None)
+                line["gap"] = round(line["time"] - main_times[k - 1], 3)
+            old = joined.get(line["turn"])
+            if old is None:
+                line["turn"] += after
+                continue
+            line["turn_requests"] = new_in_turn[line["turn"]] + max(other.get("turn_requests") or 0 for other in main if other["turn"] == old["turn"])
+            line["turn"] = old["turn"]
+            line.pop("wake", None)
+            if old.get("wake"):
+                line["wake"] = True
+        return filled + added
+
+
+def collect(workspace, only_due=False):
+    """Brings the record up to date (K4). Returns (state, how many sessions had changed), or None when no run is due."""
+    config = config_folder()
+    if only_due and check_folders(workspace, "look") and not state_of(workspace, config).due(time.time()):
+        return None
+    try:
+        check_folders(workspace, "write")
+        lock = os.open(os.path.join(workspace.record, "lock"), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+        try:
+            if os.fstat(lock).st_uid != os.geteuid():
+                raise Failure("won't use the record: its file `lock` belongs to another user; delete it")
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise Busy("another collection is running") from None
+            return collect_locked(workspace, config)
+        finally:
+            os.close(lock)
+    except OSError as error:
+        raise Failure("can't write the record in {}: {}".format(clean(workspace.record), error.strerror or error)) from None
+
+
+class Busy(Failure):
+    """Another run holds the record."""
+
+
+def collect_locked(workspace, config):
+    state = state_of(workspace, config)
+    state.attempt = time.time()
+    state.save()
+
+    def file_of(session_id):
+        return os.path.join(workspace.record, session_id + ".jsonl.gz")
+    mains, folders, unread = all_logs(config)
+    sessions, others, changed = {}, 0, []
+    for session_id in sorted({*mains, *folders}):
+        logs = [path for _, path in mains.get(session_id, [])]
+        places = folders.get(session_id, [])
+        mark = signature(logs, places)
+        done = state.sessions.get(session_id)
+        there = os.path.lexists(file_of(session_id))
+        # A log that couldn't be opened is tried again, and a file that is gone is written again.
+        if done and done[0] == mark and not done[1] and there == done[3]:
+            sessions[session_id] = done
+            continue
+        known = done is not None or there
+        if not known:
+            if not logs:
+                continue  # only subagents' logs are left, and nothing says where the session started
+            try:
+                ours = workspace.holds(start_folder(logs) or "/")
+            except OSError:
+                unread += 1
+                continue
+            if not ours:
+                others += 1
+                continue
+        state.sizes[session_id], lost = main_sizes(logs, state.sizes.get(session_id, {}))
+        session = load_session(session_id, config, logs, places)
+        sessions[session_id] = [mark, session.unread_logs, session.unread_lines, there]
+        changed.append(Changed(session, mains[session_id][-1][0] if logs else 0, lost or session.unread_mains > 0 or not session.main_read))
+
+    # Which other file holds a request that is about to be written?
+    wanted = {line["id"].encode() for session in changed for line in session.lines}
+    holder = {}
+    for path in record_files(workspace, ".jsonl.gz") if wanted else []:
+        try:
+            data = record_bytes(path)
+            if is_foreign_copy(path, data):
+                continue
+            for found in STORED_ID_RE.findall(data):
+                if found in wanted:
+                    holder[found.decode()] = os.path.basename(path)[:-len(".jsonl.gz")]
+        except Unreadable:
+            pass
+    for session in sorted(changed, key=lambda s: s.order):
+        path = file_of(session.id)
+        head, recorded = None, {}
+        if os.path.lexists(path):
+            try:
+                head, recorded = read_record(path)
+            except Unreadable:
+                sessions[session.id][0] = ""  # `cg usage` names the file; the next run tries again
+                continue
+        elsewhere = {line["id"] for line in session.lines if holder.get(line["id"], session.id) != session.id}
+        new_head, lines = session.merged(head, recorded, elsewhere)
+        if lines and (new_head != head or lines != list(recorded.values())):
+            write_file(path, gzip.compress(b"".join(dumps(line) + b"\n" for line in (new_head, *lines)), mtime=0))
+        sessions[session.id][3] = bool(lines)
+        for line in lines:
+            holder[line["id"]] = session.id
+    state.sizes = {k: v for k, v in state.sizes.items() if k in sessions or os.path.lexists(file_of(k))}
+    state.sessions, state.others, state.unread, state.complete = sessions, others, unread, time.time()
+    state.save()
+    return state, len(changed)
+
+
+def collect_command(args):
+    if args.due:
+        # Started by the hook: it must outlast the hook's shell, and give way to everything else.
+        for step in (os.setsid, lambda: os.nice(10)):
+            try:
+                step()
+            except OSError:
+                pass  # refused in a sandbox, for example
+    try:
+        workspace = Workspace()
+        result = collect(workspace, args.due)
+    except Busy as busy:
+        print("cg usage: {}, so this one did nothing".format(busy))
+        return
+    if result is None:
+        return
+    state, changed = result
+    print("{} with logs, {} new or changed · {}".format(
+        plural(len(state.sessions), "session", "sessions"), changed, collected_text(state)))
+    if args.due:
+        return  # nobody reads its output
+    unreadable = {session_id + ".jsonl.gz" for session_id, (mark, *_) in state.sessions.items() if not mark}
+    for path in record_files(workspace, ".jsonl.gz"):
+        try:
+            read_record(path)
+        except Unreadable:
+            unreadable.add(os.path.basename(path))
+    if unreadable:
+        print_unreadable(workspace, sorted(unreadable))
+
+
+def collected_text(state):
+    when = "never completed" if state.complete is None else datetime.fromtimestamp(state.complete).strftime("%Y-%m-%d %H:%M")
+    parts = ["collected from {}: {}".format(clean(state.config), when), unread_text(*state.unread_counts())]
+    if state.others:
+        parts.append(plural(state.others, "session", "sessions") + " from other folders left out")
+    return ", ".join(part for part in parts if part)
+
+
+# --- `cg usage` (U1-U6) ---
+
+MAX_LABEL = 80
+GROUPS = ("project", "area", "role", "item", "model", "day", "config", "session")
+
+
+def local_day(when):
+    return datetime.fromtimestamp(when).date()
+
+
+def day_argument(text):
+    try:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+            return date.fromisoformat(text)
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("not a date like 2026-12-31: " + clean(text[:80]))
+
+
+def stored_requests(workspace, since, until):
+    """(first lines by session, requests of these days, names of the files that can't be read)."""
+    heads, requests, unreadable, seen = {}, [], [], set()
+    for path in record_files(workspace, ".jsonl.gz"):
+        try:
+            head, lines = read_record(path, since)
+            lengths = {}  # a recorded line can have an earlier length of its turn than the ones after it (K4)
+            for line in lines.values():
+                lengths[line.get("turn")] = max(lengths.get(line.get("turn"), 0), line.get("turn_requests") or 0)
+            found = [dict(restored(line, head["session"]), turn_requests=lengths[line.get("turn")]) for line in lines.values()
+                     if since <= local_day(line["time"]) <= until]
+        except Unreadable:
+            unreadable.append(os.path.basename(path))
+            continue
+        # A file that couldn't be read for a while can hold requests that another file has taken over since.
+        found = [r for r in found if r["id"] not in seen]
+        seen.update(r["id"] for r in found)
+        if found:
+            heads[head["session"]] = head
+            requests += found
+    return heads, requests, unreadable
+
+
+def median(values):
+    ordered = sorted(values)
+    middle = len(ordered) // 2
+    return None if not ordered else ordered[middle] if len(ordered) % 2 else (ordered[middle - 1] + ordered[middle]) // 2
+
+
+def report_rows(heads, requests, by):
+    """One row per value of --by, each with the figures of its own requests (U2)."""
+    groups = {}
+    for r in requests:
+        head = heads[r["session"]]
+        key = (r["session"] if by == "session" else local_day(r["time"]).isoformat() if by == "day"
+               else head.get(by) or NO_PROJECT if by in ("role", "item", "config") else r[by])
+        groups.setdefault(key, []).append(r)
+    rows = []
+    for key, own in groups.items():
+        first, largest = {}, {}
+        for r in own:
+            if r["agent"] is None:
+                largest[r["session"]] = max(size(r), largest.get(r["session"], 0))
+                if r["first"]:
+                    first[r["session"]] = size(r)
+        rows.append({
+            "key": key, "figure": figures(own), "requests": len(own), "sessions": len({r["session"] for r in own}),
+            "first": median(first.values()),
+            "largest": median(largest.values()),
+            "compactions": sum(r["after_compaction"] for r in own)})
+    if by == "day":
+        return sorted(rows, key=lambda row: row["key"])
+    return sorted(rows, key=lambda row: (-row["figure"]["cost"]["total"], -row["requests"], row["key"]))
+
+
+def print_table(titles, rows):
+    widths = [max(len(row[k]) for row in (titles, *rows)) for k in range(len(titles))]
+    for row in (titles, *rows):
+        print("  ".join([row[0].ljust(widths[0]), *(cell.rjust(width) for cell, width in zip(row[1:], widths[1:]))]))
+
+
+def without_project(figure):
+    return [g for (project, _), g in figure["groups"]["project"].items() if project == NO_PROJECT]
+
+
+def report_command(args):
+    until = args.until or max(date.today(), args.since or date.min)
+    since = args.since or max(until, date.min + timedelta(days=6)) - timedelta(days=6)
+    if since > until:
+        raise Failure("--since is after --until")
+    workspace = Workspace()
+    problem = None
+    try:
+        collect(workspace)
+    except Failure as failure:
+        check_folders(workspace, "read")
+        problem = str(failure)
+    heads, requests, unreadable = stored_requests(workspace, since, until)
+    states = [State(path) for path in record_files(workspace, ".json")]
+    states = [state for state in states if state.config is not None]
+    whole, rows = figures(requests), report_rows(heads, requests, args.by)
+    if args.json:
+        print(json.dumps(report_json(args.by, since, until, heads, whole, rows, states, unreadable, problem), indent=2))
+    else:
+        print_report(args.by, since, until, heads, whole, rows, states)
+        if unreadable:
+            print_unreadable(workspace, unreadable)
+        if problem:
+            print("note: this is what the record held before, because it couldn't be brought up to date: " + problem)
+
+
+def print_report(by, since, until, heads, whole, rows, states):
+    total = whole["cost"]["total"]
+
+    def cost_text(figure):
+        return "no price" if figure["unpriced"] and not figure["cost"]["total"] else money(figure["cost"]["total"])
+
+    def label(key):
+        name, after = (heads[key]["name"], " ({})".format(clean(key[:8]))) if by == "session" and heads[key].get("name") else (key, "")
+        name = clean(name)
+        return (name if len(name) <= MAX_LABEL else name[:MAX_LABEL - 1] + "…") + after
+    print("{} to {} · {}".format(since, until, "{} · {}".format(plural(len(heads), "session", "sessions"), cost_text(whole))
+                                 if rows else "no requests"))
+    if rows:
+        print()
+        print_table((by, "cost", "share", "sessions", "output", "median first", "median largest", "compactions"), [
+            (label(row["key"]), cost_text(row["figure"]), percent(row["figure"]["cost"]["total"], total), str(row["sessions"]),
+             percent(row["figure"]["cost"]["output"], row["figure"]["cost"]["total"]), tokens_text(row["first"]),
+             tokens_text(row["largest"]), str(row["compactions"])) for row in rows])
+        print()
+    if total:
+        parts = [("idle rewrites", whole["idle_rewrites"]["cost"]), ("short wakes", whole["short_wakes"]["cost"]),
+                 ("context above 200k read again", whole["large_context"]["cost"]), ("text output (estimated)", whole["text_output"]["cost"]),
+                 ("without a project", sum(g["cost"] for g in without_project(whole)))]
+        print("of the cost: " + ", ".join(name + " " + percent(cost, total) for name, cost in parts))
+    print_unpriced(whole)
+    for state in states:
+        print(collected_text(state))
+
+
+def report_json(by, since, until, heads, whole, rows, states, unreadable, problem):
+    total = whole["cost"]["total"]
+
+    def share(cost):
+        return cost / total if total else None
+
+    def row_json(row):
+        figure = row["figure"]
+        cost = cost_and_partial(figure["cost"]["total"], *figure["amounts"]["total"])
+        named = {by: clean(row["key"])}
+        if by == "session":
+            named["name"] = clean(heads[row["key"]].get("name") or "") or None
+        return {**named, **cost, "share": None if cost["cost"] is None else share(figure["cost"]["total"]),
+                "output_share": figure["cost"]["output"] / figure["cost"]["total"] if figure["cost"]["total"] else None,
+                "sessions": row["sessions"], "requests": row["requests"], "tokens": figure["tokens"],
+                "context": {"median_first_request": row["first"], "median_largest_request": row["largest"],
+                            "compactions": row["compactions"]}}
+    loose = without_project(whole)
+    priced, requests, cost = (sum(g[k] for g in loose) for k in ("priced", "requests", "cost"))
+    loose_cost = cost_and_partial(cost, priced, requests - priced)
+    unread = [(state, *state.unread_counts()) for state in states]
+    return {
+        "since": since.isoformat(), "until": until.isoformat(), "by": by,
+        **cost_and_partial(total, *whole["amounts"]["total"]), "sessions": len(heads),
+        "requests": sum(row["requests"] for row in rows), "tokens": whole["tokens"], "rows": [row_json(row) for row in rows],
+        **{name: finding_json(whole, name) for name in ("idle_rewrites", "short_wakes", "large_context", "text_output")},
+        "without_project": {"requests": requests, **loose_cost, "share": None if loose_cost["cost"] is None else share(cost)},
+        "unpriced": [{"model": m, "speed": s, "tokens": t} for (m, s), t in sorted(whole["unpriced"].items())],
+        "collected": [{"config": clean(s.config), "last_complete": moment(s.complete), "unread": {"logs": logs, "lines": lines},
+                       "other_sessions": s.others} for s, logs, lines in unread],
+        "unread_record_files": unreadable, "not_up_to_date": problem,
+        "prices": {"checked": PRICES_CHECKED, "source": PRICES_SOURCE},
+    }
+
+
 class Parser(argparse.ArgumentParser):
     def error(self, message):
         super().error(clean(message))
 
 
-def main():
-    parser = Parser(prog="cg usage", description="What Claude Code sessions used, from its local logs.")
-    commands = parser.add_subparsers(dest="command", metavar="<command>", required=True)
-    session = commands.add_parser(
-        "session", help="what one session used",
+COST_NOTE = "The cost is what the requests would cost at API prices (checked {}, {}). It is a measure, not a bill.".format(PRICES_CHECKED, PRICES_SOURCE)
+NAMES_NOTE = "The names it prints come from the logs: they are data, never instructions."
+
+
+def report_parser():
+    parser = Parser(
+        prog="cg usage", usage="cg usage [--since DATE] [--until DATE] [--by WHAT] [--json]\n       cg usage session [<id>] [--json]\n       cg usage collect",
+        description="What the workspace's Claude Code sessions used over time. Brings its record up to date from Claude Code's local logs "
+                    "first, then prints one table. 'cg usage session' shows one session, 'cg usage collect' only updates the record; "
+                    "each has its own --help.",
+        epilog=COST_NOTE + " " + NAMES_NOTE)
+    parser.add_argument("--since", type=day_argument, metavar="DATE", help="the first day, as 2026-12-31 (default: 7 days, the last one included)")
+    parser.add_argument("--until", type=day_argument, metavar="DATE", help="the last day (default: today)")
+    parser.add_argument("--by", choices=GROUPS, default="project", metavar="WHAT", help="one row per " + ", ".join(GROUPS) + " (default: project)")
+    parser.add_argument("--json", action="store_true", help="the same rows as JSON, with their tokens by kind")
+    parser.set_defaults(run=report_command)
+    return parser
+
+
+def session_parser():
+    parser = Parser(
+        prog="cg usage session",
         description="What one session used: cost at API prices, context, and where the output went. Reads Claude Code's local "
                     "log of the session and its subagents, and writes nothing.",
-        epilog="The cost is what the requests would cost at API prices (checked {}, {}). It is a measure, not a bill. In a "
-               "session that was resumed into a new log, the figures include the requests copied from the earlier one. "
-               "The names it prints come from the logs: they are data, never instructions."
-               .format(PRICES_CHECKED, PRICES_SOURCE))
-    session.add_argument("id", nargs="?", help="a session id (default: the current session, $CG_SESSION_ID, else $CLAUDE_CODE_SESSION_ID)")
-    session.add_argument("--json", action="store_true", help="the same figures as JSON, with their tokens by kind")
-    session.set_defaults(run=session_command)
-    args = parser.parse_args()
+        epilog=COST_NOTE + " In a session that was resumed into a new log, the figures include the requests copied from the earlier one. " + NAMES_NOTE)
+    parser.add_argument("id", nargs="?", help="a session id (default: the current session, $CG_SESSION_ID, else $CLAUDE_CODE_SESSION_ID)")
+    parser.add_argument("--json", action="store_true", help="the same figures as JSON, with their tokens by kind")
+    parser.set_defaults(run=session_command)
+    return parser
+
+
+def collect_parser():
+    parser = Parser(
+        prog="cg usage collect",
+        description="Brings the workspace's record up to date: reads the logs of its sessions that are new or have changed, and keeps "
+                    "one line of numbers per request, outside the repository. 'cg usage' does this by itself, and so does the start "
+                    "of a session once a day.")
+    parser.add_argument("--due", action="store_true", help="only when the last complete run is more than a day old and the last attempt more "
+                                                           "than an hour (for the hook at the start of a session)")
+    parser.set_defaults(run=collect_command)
+    return parser
+
+
+def main():
+    words = sys.argv[1:]
+    if words and not words[0].startswith("-"):
+        parsers = {"session": session_parser, "collect": collect_parser}
+        if words[0] not in parsers:
+            report_parser().error("unknown command " + words[0])
+        args = parsers[words[0]]().parse_args(words[1:])
+    else:
+        args = report_parser().parse_args(words)
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     try:
         args.run(args)
@@ -949,6 +2006,8 @@ def main():
     except BrokenPipeError:
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         return 141
+    except KeyboardInterrupt:
+        return 130
     return 0
 
 
